@@ -88,7 +88,7 @@ func main() {
     }
     
     // 转换单个图片为 AVIF
-    archive.Convert2AVIF("/path/to/image.jpg")
+    archive.Convert2AVIF("/path/to/image.jpg", 0)
     
     // 处理有声书音频
     archive.ConvertAudio("/path/to/audiobook.mp3", archive.AudioBookType)
@@ -128,7 +128,7 @@ if err != nil {
 
 | 函数 | 描述 | 参数 |
 |------|------|------|
-| `Convert2AVIF(src string)` | 图片转 AVIF 格式 | 源文件路径 |
+| `Convert2AVIF(src string, threads int)` | 图片转 AVIF 格式，threads 为 avifenc 线程数（0 为全部线程） | 源文件路径, 线程数 |
 
 ### 音频处理函数
 

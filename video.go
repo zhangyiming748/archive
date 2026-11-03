@@ -90,7 +90,12 @@ func Convert2H265(src string, fhd, force bool, limit int) {
 	mi := FastMediaInfo.GetStandMediaInfo(src)
 	vInfo := mi.Video
 	var cmd *exec.Cmd
-	args := []string{"-i", src}
+	// 输入侧 -threads 限制解码线程,0 表示自动;filter_threads 限制滤镜线程(x265 编码器线程需通过 pools 控制)
+	args := []string{"-threads", strconv.Itoa(limit)}
+	if limit > 0 {
+		args = append(args, "-filter_threads", strconv.Itoa(limit))
+	}
+	args = append(args, "-i", src)
 	dst := replaceExt(src, "_tmp.mp4")
 
 	// 优先检查分辨率是否需要转换
@@ -128,14 +133,19 @@ func Convert2H265(src string, fhd, force bool, limit int) {
 		args = append(args, "-crf", "24") // H.265的CRF 24在画质和大小之间取得良好平衡
 		// 根据源视频位深自动选择像素格式,避免不必要的10-bit转换
 		args = append(args, "-pix_fmt", "yuv420p")
-		args = append(args, "-x265-params", "aq-mode=3:aq-strength=1.2:psy-rd=2.0:psy-rdoq=2.0:rdoq-level=1") // 优化的心理视觉参数
+		// x265 自己的线程池不受 ffmpeg -threads 约束,必须用 pools 显式限制;limit 为 0 时保持自动
+		x265Params := "aq-mode=3:aq-strength=1.2:psy-rd=2.0:psy-rdoq=2.0:rdoq-level=1"
+		if limit > 0 {
+			x265Params += ":pools=" + strconv.Itoa(limit)
+		}
+		args = append(args, "-x265-params", x265Params) // 优化的心理视觉参数
 		if needsResize {
 			args = append(args, "-vf", "scale=if(gt(iw\\,ih)\\,iw*1080/ih\\,1920):if(gt(iw\\,ih)\\,1080\\,ih*1920/iw):-2")
 		}
 	}
 	// 如果视频带字幕流,字幕轨原样(copy)保留,不转码也不丢弃
 	args = appendSubtitleCopyArgs(args, src)
-	// 限制 FFmpeg 可使用的 CPU 线程数,0 表示由 FFmpeg 自行使用全部线程
+	// 输出侧 -threads 限制编码器线程,0 表示由 FFmpeg 自行使用全部线程
 	args = append(args, "-threads", strconv.Itoa(limit))
 	args = append(args, "-map_chapters", "-1")
 	if force {
@@ -346,7 +356,12 @@ func ReEncode2H265KeepContainer(src string, fhd, force bool, limit int) (success
 
 	ext := filepath.Ext(src)
 	dst := strings.Replace(src, ext, "_tmp"+ext, 1)
-	args := []string{"-i", src}
+	// 输入侧 -threads 限制解码线程,0 表示自动;filter_threads 限制滤镜线程(x265 编码器线程需通过 pools 控制)
+	args := []string{"-threads", strconv.Itoa(limit)}
+	if limit > 0 {
+		args = append(args, "-filter_threads", strconv.Itoa(limit))
+	}
+	args = append(args, "-i", src)
 
 	// 带字幕流时字幕轨必须原样(copy)保留,不做任何转码/丢弃
 	if strings.ToLower(ext) == ".mkv" {
@@ -368,7 +383,12 @@ func ReEncode2H265KeepContainer(src string, fhd, force bool, limit int) (success
 	args = append(args, "-crf", "24") // H.265的CRF 24在画质和大小之间取得良好平衡
 	// 根据源视频位深自动选择像素格式,避免不必要的10-bit转换
 	args = append(args, "-pix_fmt", "yuv420p")
-	args = append(args, "-x265-params", "aq-mode=3:aq-strength=1.2:psy-rd=2.0:psy-rdoq=2.0:rdoq-level=1") // 优化的心理视觉参数
+	// x265 自己的线程池不受 ffmpeg -threads 约束,必须用 pools 显式限制;limit 为 0 时保持自动
+	x265Params := "aq-mode=3:aq-strength=1.2:psy-rd=2.0:psy-rdoq=2.0:rdoq-level=1"
+	if limit > 0 {
+		x265Params += ":pools=" + strconv.Itoa(limit)
+	}
+	args = append(args, "-x265-params", x265Params) // 优化的心理视觉参数
 	if fhd && overFHD(vInfo) {
 		args = append(args, "-vf", "scale=if(gt(iw\\,ih)\\,iw*1080/ih\\,1920):if(gt(iw\\,ih)\\,1080\\,ih*1920/iw):-2")
 	}
