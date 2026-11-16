@@ -46,6 +46,8 @@ github.com/zhangyiming748/finder v0.0.9 h1:RsZp6A4Qxe+OpZ+qW30v0cBE6Q+fG+ETEz/NU
 github.com/zhangyiming748/finder v0.0.9/go.mod h1:92Nl48xt4VYxeyQIlYuxvhX+sCVba9SlKEWKMHzzDdA=
 github.com/zhangyiming748/stand v0.0.4 h1:BhSdOgTYeRVRP4C2Q0QFZdUzljvHfErGYhIZZD7qRWQ=
 github.com/zhangyiming748/stand v0.0.4/go.mod h1:w+oNJQxKSbk1oYr+DuC+woAFQAApX9VYRN7+jelMQq8=
+github.com/zhangyiming748/stand v0.0.5 h1:lXqwZYPrAajuBgqV6N8eh6uCt6qFqOgoerVKjDXbpzM=
+github.com/zhangyiming748/stand v0.0.5/go.mod h1:w+oNJQxKSbk1oYr+DuC+woAFQAApX9VYRN7+jelMQq8=
 golang.org/x/mod v0.38.0 h1:MECBjubtXD7yj4HrhIUcywNaGeNVUdfVnxmPajOk4yk=
 golang.org/x/mod v0.38.0/go.mod h1:V6Xz0pq8TQ3dGqVQ1FVHuelZpAL0uNhSkk9ogYP3c40=
 golang.org/x/sync v0.22.0 h1:SZjpbeLmrCk4xhRSZFNZW5gFUeCeFgjekvI/+gfScek=
