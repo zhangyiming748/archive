@@ -6,6 +6,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/zhangyiming748/FastMediaInfo"
 	"github.com/zhangyiming748/archive/util"
 )
 
@@ -62,6 +63,89 @@ func TestExecCommandWithBar(t *testing.T) {
 		t.Log("  - 处理速度(it/s)")
 		t.Log("  - 预估剩余时间")
 	}
+}
+
+func TestNeeds60FPSInterpolation(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name    string
+		video   FastMediaInfo.Video
+		enabled bool
+		want    bool
+	}{
+		{name: "24fps enabled", video: FastMediaInfo.Video{FrameRate: "24"}, enabled: true, want: true},
+		{name: "59.94fps enabled", video: FastMediaInfo.Video{FrameRateNum: "60000", FrameRateDen: "1001"}, enabled: true, want: true},
+		{name: "60fps enabled", video: FastMediaInfo.Video{FrameRate: "60"}, enabled: true, want: false},
+		{name: "120fps enabled", video: FastMediaInfo.Video{FrameRate: "120"}, enabled: true, want: false},
+		{name: "unknown enabled", video: FastMediaInfo.Video{}, enabled: true, want: false},
+		{name: "24fps disabled", video: FastMediaInfo.Video{FrameRate: "24"}, enabled: false, want: false},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			if got := needs60FPSInterpolation(tt.video, tt.enabled); got != tt.want {
+				t.Fatalf("needs60FPSInterpolation() = %v, want %v", got, tt.want)
+			}
+		})
+	}
+}
+
+func TestBuildH265StreamArgsInterpolationSwitch(t *testing.T) {
+	t.Parallel()
+
+	mi := &FastMediaInfo.PrettyInfo{Video: FastMediaInfo.Video{
+		Format:       "AVC",
+		Width:        "1920",
+		Height:       "1080",
+		FrameRate:    "24",
+		FrameRateNum: "24",
+		FrameRateDen: "1",
+	}}
+	baseOpts := h265ArgsOptions{Container: ".mp4", Preset: "slow"}
+
+	t.Run("false preserves original filter behavior", func(t *testing.T) {
+		plan := buildH265StreamArgs("input.mp4", mi, baseOpts)
+		if got := h265OptionValue(plan.Args, "-vf"); got != "" {
+			t.Fatalf("-vf = %q, want no filter", got)
+		}
+	})
+
+	t.Run("true adds motion interpolation", func(t *testing.T) {
+		opts := baseOpts
+		opts.Interpolate60FPS = true
+		plan := buildH265StreamArgs("input.mp4", mi, opts)
+		if !plan.Reencoded || plan.Skipped {
+			t.Fatalf("unexpected plan flags: %+v", plan)
+		}
+		if got := h265OptionValue(plan.Args, "-vf"); got != minterpolate60FPSFilter {
+			t.Fatalf("-vf = %q, want %q", got, minterpolate60FPSFilter)
+		}
+	})
+
+	t.Run("scale runs before interpolation", func(t *testing.T) {
+		large := *mi
+		large.Video.Width = "3840"
+		large.Video.Height = "2160"
+		opts := baseOpts
+		opts.FHD = true
+		opts.Interpolate60FPS = true
+		plan := buildH265StreamArgs("input.mp4", &large, opts)
+		want := scaleTo1080pFilter + "," + minterpolate60FPSFilter
+		if got := h265OptionValue(plan.Args, "-vf"); got != want {
+			t.Fatalf("-vf = %q, want %q", got, want)
+		}
+	})
+}
+
+func h265OptionValue(args []string, option string) string {
+	for i := 0; i+1 < len(args); i++ {
+		if args[i] == option {
+			return args[i+1]
+		}
+	}
+	return ""
 }
 
 // TestGetFrameNum 测试帧数提取功能

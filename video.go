@@ -21,29 +21,32 @@ const opusStereoDownmix = "pan=stereo|c0=FL+0.5*FC+0.5*BL+0.5*SL|c1=FR+0.5*FC+0.
 
 // 转换mkv文件为h265格式,但保留全部的音频轨,字幕轨
 // ffmpeg -i .\天将雄狮.Dragon.Blade.2015.BluRay.1080p.x265.10bit.MNHD-FRDS.mkv -map 0 -c:v libx265 -c:a aac -tag:v hvc1 -c:s copy 天将雄狮.mkv
-func ConvertMKV2H265(src string, fhd bool) {
+// interpolate60FPS 为 true 时,仅对低于60fps的视频做运动补偿插值;false 保持原帧率.
+func ConvertMKV2H265(src string, fhd, interpolate60FPS bool) {
 	log.Printf("处理视频文件:%s\n", src)
-	reencodeH265(src, fhd, false, 0, ".mkv", h265ArgsOptions{Container: ".mkv", Preset: "medium", CRF: "28"})
+	reencodeH265(src, fhd, false, 0, ".mkv", h265ArgsOptions{Container: ".mkv", Preset: "medium", CRF: "28", Interpolate60FPS: interpolate60FPS})
 }
 
 /*
 最终转换视频文件为带hvc1标签的MP4文件 mkv除外
 limit 控制 FFmpeg 可使用的 CPU 线程数,填几就是几;填 0 时同样传 0,由 FFmpeg 自行使用全部线程
+interpolate60FPS 控制是否对低于60fps的视频做运动补偿插值;false 保持原帧率
 */
-func Convert2H265(src string, fhd, force bool, limit int) {
+func Convert2H265(src string, fhd, force bool, limit int, interpolate60FPS bool) {
 	if strings.ToLower(filepath.Ext(src)) == ".mkv" {
 		log.Printf("检测到mkv文件:%s,使用mkv逻辑单独处理", src)
-		ReEncode2H265KeepContainer(src, fhd, force, limit)
+		reencode2H265KeepContainer(src, fhd, force, limit, interpolate60FPS)
 		return
 	}
-	reencodeH265(src, fhd, force, limit, ".mp4", h265ArgsOptions{Container: ".mp4", Preset: "slow"})
+	reencodeH265(src, fhd, force, limit, ".mp4", h265ArgsOptions{Container: ".mp4", Preset: "slow", Interpolate60FPS: interpolate60FPS})
 }
 
 /*
 最终转换视频文件为带hvc1标签的MP4文件
+interpolate60FPS 为 true 时,仅对低于60fps的视频做运动补偿插值;false 保持原帧率
 */
-func Convert2H265MP4(src string, fhd, force bool) (success bool) {
-	return reencodeH265(src, fhd, force, 0, ".mp4", h265ArgsOptions{Container: ".mp4", Preset: "slow"})
+func Convert2H265MP4(src string, fhd, force, interpolate60FPS bool) (success bool) {
+	return reencodeH265(src, fhd, force, 0, ".mp4", h265ArgsOptions{Container: ".mp4", Preset: "slow", Interpolate60FPS: interpolate60FPS})
 }
 
 // isEncodedByLibx265 通过 ffprobe 读取视频流的 encoder 标签判断是否由 libx265 编码.
@@ -96,13 +99,19 @@ func appendSubtitleCopyArgs(args []string, src string) []string {
 // scaleTo1080pFilter 把超过 1080p 的画面按短边 1080 等比缩小,长宽都取偶数以适配 yuv420
 const scaleTo1080pFilter = "scale=if(gt(iw\\,ih)\\,iw*1080/ih\\,1920):if(gt(iw\\,ih)\\,1080\\,ih*1920/iw):-2"
 
+const targetVideoFPS = 60.0
+
+// minterpolate60FPSFilter 使用运动补偿插值生成中间帧,而不是简单复制帧.
+const minterpolate60FPSFilter = "minterpolate=fps=60:mi_mode=mci"
+
 // h265ArgsOptions 描述各转码入口在参数上的差异,参数的实际拼装全部集中在 buildH265StreamArgs
 type h265ArgsOptions struct {
-	Container string // 输出容器扩展名(小写,如 ".mp4"、".mkv"),用于判断容器是否与源一致
-	Limit     int    // FFmpeg 线程数上限,0 表示由 FFmpeg 自行决定
-	FHD       bool   // 源超过 1080p 时是否缩放到 1080p
-	Preset    string // x265 preset
-	CRF       string // 非空时直接使用该值,为空则按源视频参数动态推导
+	Container        string // 输出容器扩展名(小写,如 ".mp4"、".mkv"),用于判断容器是否与源一致
+	Limit            int    // FFmpeg 线程数上限,0 表示由 FFmpeg 自行决定
+	FHD              bool   // 源超过 1080p 时是否缩放到 1080p
+	Preset           string // x265 preset
+	CRF              string // 非空时直接使用该值,为空则按源视频参数动态推导
+	Interpolate60FPS bool   // 为 true 且源低于60fps时运动插值到60fps;false 保持原帧率
 }
 
 // h265StreamPlan 是一次 H.265 转换在视频/音频参数层面的结果
@@ -117,23 +126,25 @@ type h265StreamPlan struct {
 func buildH265StreamArgs(src string, mi *FastMediaInfo.PrettyInfo, opts h265ArgsOptions) h265StreamPlan {
 	vInfo := mi.Video
 	needsResize := opts.FHD && overFHD(vInfo)
+	needsInterpolation := needs60FPSInterpolation(vInfo, opts.Interpolate60FPS)
 
 	// 只有 HEVC、确实由 libx265 产出、且容器与输出一致时,才可能只需重新封装;
-	// 即使是 HEVC,只要来自硬件编码器(NVENC/QSV/AMF/VideoToolbox 等)或非 libx265 产出,也要重编码
+	// 即使是 HEVC,只要来自硬件编码器(NVENC/QSV/AMF/VideoToolbox 等)或非 libx265 产出,也要重编码.
+	// 需要补帧时不能跳过或流拷贝,否则不会经过 minterpolate.
 	alreadyLibx265 := isH265(vInfo) && isEncodedByLibx265(src) && strings.EqualFold(filepath.Ext(src), opts.Container)
-	if alreadyLibx265 && hasTag(vInfo) && !needsResize {
-		log.Printf("跳过已经是h265编码并且带有hvc1标签且分辨率符合要求的视频文件:%s\n", src)
+	if alreadyLibx265 && hasTag(vInfo) && !needsResize && !needsInterpolation {
+		log.Printf("跳过已经是h265编码并且带有hvc1标签且分辨率/帧率符合要求的视频文件:%s\n", src)
 		return h265StreamPlan{Skipped: true}
 	}
 
-	// 只是补 hvc1 标签且不用缩放时才能走流拷贝:-vf 与 -c:v copy 互斥,同时使用会被 FFmpeg 直接拒绝
-	if alreadyLibx265 && !needsResize {
+	// 只是补 hvc1 标签且不用缩放/补帧时才能走流拷贝:-vf 与 -c:v copy 互斥,同时使用会被 FFmpeg 直接拒绝
+	if alreadyLibx265 && !needsResize && !needsInterpolation {
 		log.Printf("处理HEVC编码但是不带有hvc1标签的视频文件:%s\n", src)
 		return h265StreamPlan{Args: []string{"-c:v", "copy", "-c:a", "copy", "-tag:v", "hvc1"}}
 	}
 
 	if alreadyLibx265 {
-		log.Printf("处理HEVC编码带有hvc1标签但分辨率超标的视频文件:%s\n", src)
+		log.Printf("处理HEVC编码带有hvc1标签但分辨率或帧率不符合要求的视频文件:%s\n", src)
 	} else if isH265(vInfo) {
 		log.Printf("视频是HEVC编码但非libx265编码器产出,使用libx265重新编码:%s\n", src)
 	} else {
@@ -159,10 +170,35 @@ func buildH265StreamArgs(src string, mi *FastMediaInfo.PrettyInfo, opts h265Args
 	args = append(args, "-pix_fmt", profile.PixFmt)
 	// x265 自己的线程池不受 ffmpeg -threads 约束,必须用 pools 显式限制(已由推导函数拼好)
 	args = append(args, "-x265-params", profile.X265Params)
+	var filters []string
 	if needsResize {
-		args = append(args, "-vf", scaleTo1080pFilter)
+		filters = append(filters, scaleTo1080pFilter)
+	}
+	if needsInterpolation {
+		filters = append(filters, minterpolate60FPSFilter)
+		log.Printf("已开启60fps补帧:源帧率%.3ffps,使用运动补偿插值:%s\n", sourceVideoFPS(vInfo), src)
+	}
+	if len(filters) > 0 {
+		args = append(args, "-vf", strings.Join(filters, ","))
 	}
 	return h265StreamPlan{Args: args, Reencoded: true}
+}
+
+// needs60FPSInterpolation 仅在调用方显式开启且能确认源帧率低于60fps时补帧.
+// 帧率未知时不猜测,避免对无法探测帧率的输入额外执行昂贵的运动估计.
+func needs60FPSInterpolation(vInfo FastMediaInfo.Video, enabled bool) bool {
+	fps := sourceVideoFPS(vInfo)
+	return enabled && fps > 0 && fps < targetVideoFPS
+}
+
+// sourceVideoFPS 优先使用帧率分子/分母,避免29.97等帧率被四舍五入后影响60fps边界判断.
+func sourceVideoFPS(vInfo FastMediaInfo.Video) float64 {
+	num := atofOrZero(vInfo.FrameRateNum)
+	den := atofOrZero(vInfo.FrameRateDen)
+	if num > 0 && den > 0 {
+		return num / den
+	}
+	return atofOrZero(vInfo.FrameRate)
 }
 
 // appendStreamMapping 按容器决定音轨/字幕轨的保留方式:
@@ -442,8 +478,17 @@ func atofOrZero(s string) float64 {
 limit 控制 FFmpeg 可使用的 CPU 线程数,填几就是几;填 0 时同样传 0,由 FFmpeg 自行使用全部线程
 */
 func ReEncode2H265KeepContainer(src string, fhd, force bool, limit int) (success bool) {
+	return reencode2H265KeepContainer(src, fhd, force, limit, false)
+}
+
+// reencode2H265KeepContainer 供需要指定是否补帧的同容器入口复用.
+func reencode2H265KeepContainer(src string, fhd, force bool, limit int, interpolate60FPS bool) bool {
 	// finalExt 为空表示保持源扩展名
-	return reencodeH265(src, fhd, force, limit, "", h265ArgsOptions{Container: strings.ToLower(filepath.Ext(src)), Preset: "slow"})
+	return reencodeH265(src, fhd, force, limit, "", h265ArgsOptions{
+		Container:        strings.ToLower(filepath.Ext(src)),
+		Preset:           "slow",
+		Interpolate60FPS: interpolate60FPS,
+	})
 }
 
 func isH265(vInfo FastMediaInfo.Video) bool {
@@ -728,6 +773,7 @@ func DjiVideoConvert(src, dst string) {
 	// 检查转换后的文件是否为0字节,如果是则说明FFmpeg实际执行失败
 	checkOutputFileValid(dst)
 }
+
 // ffmpegEncoders 缓存 ffmpeg -encoders 的输出,避免每个编码器判断都重新启动一次进程
 var (
 	ffmpegEncodersOnce sync.Once

@@ -84,7 +84,7 @@ func main() {
     // 批量转换视频文件为 H.265
     videos := finder.FindAllVideos("/path/to/videos")
     for _, video := range videos {
-        archive.Convert2H265(video, false, false, 0)
+        archive.Convert2H265(video, false, false, 0, false)
     }
     
     // 转换单个图片为 AVIF
@@ -99,7 +99,7 @@ func main() {
 
 ```go
 // MKV 文件专用处理（保留所有轨道）
-archive.ConvertMKV2H265("/path/to/movie.mkv")
+archive.ConvertMKV2H265("/path/to/movie.mkv", false, false)
 
 // 快速标准化转换
 archive.FastConvertVideo2StandAvc("/path/to/video.avi")
@@ -117,8 +117,8 @@ if err != nil {
 
 | 函数 | 描述 | 参数 |
 |------|------|------|
-| `ConvertMKV2H265(src string)` | MKV 转 H.265，保留所有音轨字幕 | 源文件路径 |
-| `Convert2H265(src string, fhd, force bool, limit int)` | 通用视频转 H.265 MP4，limit 为 FFmpeg 线程数（0 为全部线程） | 源文件路径 |
+| `ConvertMKV2H265(src string, fhd, interpolate60FPS bool)` | MKV 转 H.265，保留所有音轨字幕；interpolate60FPS 控制低帧率运动补帧 | 源文件路径、是否缩放至1080p、是否补帧到60fps |
+| `Convert2H265(src string, fhd, force bool, limit int, interpolate60FPS bool)` | 通用视频转 H.265，limit 为 FFmpeg 线程数（0 为全部线程）；interpolate60FPS 控制低帧率运动补帧 | 源文件路径、缩放/覆盖/线程/补帧选项 |
 | `CloneMkv2H265(src string)` | MKV 文件克隆转码 | 源文件路径 |
 | `FastConvertVideo2StandAvc(src string)` | 快速标准化 AVC 转换 | 源文件路径 |
 | `FastConvertMkv(src string)` | 快速 MKV 转 MP4 | 源文件路径 |
