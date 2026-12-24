@@ -28,17 +28,24 @@ func ConvertMKV2H265(src string, fhd, interpolate60FPS bool) {
 }
 
 /*
-最终转换视频文件为带hvc1标签的MP4文件 mkv除外
+最终转换视频文件为带hvc1标签的MP4文件;含任意字幕轨的MKV例外,保持MKV容器并复制全部字幕.
 limit 控制 FFmpeg 可使用的 CPU 线程数,填几就是几;填 0 时同样传 0,由 FFmpeg 自行使用全部线程
 interpolate60FPS 控制是否对低于60fps的视频做运动补偿插值;false 保持原帧率
 */
 func Convert2H265(src string, fhd, force bool, limit int, interpolate60FPS bool) {
-	if strings.ToLower(filepath.Ext(src)) == ".mkv" {
-		log.Printf("检测到mkv文件:%s,使用mkv逻辑单独处理", src)
+	isMKV := strings.EqualFold(filepath.Ext(src), ".mkv")
+	hasSubtitles := isMKV && hasSubtitleStream(src)
+	if shouldKeepMKVContainer(isMKV, hasSubtitles) {
+		log.Printf("检测到含字幕轨的mkv文件:%s,保持mkv容器并复制全部字幕", src)
 		reencode2H265KeepContainer(src, fhd, force, limit, interpolate60FPS)
 		return
 	}
 	reencodeH265(src, fhd, force, limit, ".mp4", h265ArgsOptions{Container: ".mp4", Preset: "slow", Interpolate60FPS: interpolate60FPS})
+}
+
+// shouldKeepMKVContainer 只有含字幕轨的MKV才保留原容器;无字幕MKV也走普通MP4流程.
+func shouldKeepMKVContainer(isMKV, hasSubtitles bool) bool {
+	return isMKV && hasSubtitles
 }
 
 /*

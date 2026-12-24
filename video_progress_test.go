@@ -65,6 +65,30 @@ func TestExecCommandWithBar(t *testing.T) {
 	}
 }
 
+func TestShouldKeepMKVContainer(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name         string
+		isMKV        bool
+		hasSubtitles bool
+		wantKeepMKV  bool
+	}{
+		{name: "mkv with subtitles keeps container", isMKV: true, hasSubtitles: true, wantKeepMKV: true},
+		{name: "mkv without subtitles uses mp4", isMKV: true, hasSubtitles: false, wantKeepMKV: false},
+		{name: "mp4 with subtitles does not use mkv branch", isMKV: false, hasSubtitles: true, wantKeepMKV: false},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			if got := shouldKeepMKVContainer(tt.isMKV, tt.hasSubtitles); got != tt.wantKeepMKV {
+				t.Fatalf("shouldKeepMKVContainer() = %v, want %v", got, tt.wantKeepMKV)
+			}
+		})
+	}
+}
+
 func TestNeeds60FPSInterpolation(t *testing.T) {
 	t.Parallel()
 

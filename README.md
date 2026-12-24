@@ -118,7 +118,7 @@ if err != nil {
 | 函数 | 描述 | 参数 |
 |------|------|------|
 | `ConvertMKV2H265(src string, fhd, interpolate60FPS bool)` | MKV 转 H.265，保留所有音轨字幕；interpolate60FPS 控制低帧率运动补帧 | 源文件路径、是否缩放至1080p、是否补帧到60fps |
-| `Convert2H265(src string, fhd, force bool, limit int, interpolate60FPS bool)` | 通用视频转 H.265，limit 为 FFmpeg 线程数（0 为全部线程）；interpolate60FPS 控制低帧率运动补帧 | 源文件路径、缩放/覆盖/线程/补帧选项 |
+| `Convert2H265(src string, fhd, force bool, limit int, interpolate60FPS bool)` | 通用视频转 H.265 MP4；含任意字幕轨的 MKV 保持原容器并复制字幕。limit 为 FFmpeg 线程数（0 为全部线程），interpolate60FPS 控制低帧率运动补帧 | 源文件路径、缩放/覆盖/线程/补帧选项 |
 | `CloneMkv2H265(src string)` | MKV 文件克隆转码 | 源文件路径 |
 | `FastConvertVideo2StandAvc(src string)` | 快速标准化 AVC 转换 | 源文件路径 |
 | `FastConvertMkv(src string)` | 快速 MKV 转 MP4 | 源文件路径 |
