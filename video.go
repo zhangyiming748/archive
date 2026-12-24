@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/zhangyiming748/FastMediaInfo"
@@ -21,60 +22,8 @@ const opusStereoDownmix = "pan=stereo|c0=FL+0.5*FC+0.5*BL+0.5*SL|c1=FR+0.5*FC+0.
 // 转换mkv文件为h265格式,但保留全部的音频轨,字幕轨
 // ffmpeg -i .\天将雄狮.Dragon.Blade.2015.BluRay.1080p.x265.10bit.MNHD-FRDS.mkv -map 0 -c:v libx265 -c:a aac -tag:v hvc1 -c:s copy 天将雄狮.mkv
 func ConvertMKV2H265(src string, fhd bool) {
-	mi := FastMediaInfo.GetStandMediaInfo(src)
-	vInfo := mi.Video
-	var cmd *exec.Cmd
-	args := []string{"-i", src}
-	dst := replaceExt(src, "_tmp.mkv")
-
 	log.Printf("处理视频文件:%s\n", src)
-	args = append(args, "-map", "0")
-	args = append(args, "-c:v", "libx265")
-	args = append(args, "-tag:v", "hvc1")
-	args = append(args, "-c:a", "libopus")
-	args = append(args, "-b:a", "160k")
-	args = append(args, "-application", "audio")
-	args = append(args, "-af", opusStereoDownmix)
-	args = append(args, "-c:s", "copy")
-	if fhd {
-		if overFHD(vInfo) {
-			args = append(args, "-vf", "scale=if(gt(iw\\,ih)\\,iw*1080/ih\\,1920):if(gt(iw\\,ih)\\,1080\\,ih*1920/iw):-2")
-		}
-	}
-	args = append(args, dst)
-	cmd = exec.Command("ffmpeg", args...)
-	log.Printf("开始执行命令:%s\n", cmd.String())
-	err := stand.ExecCommandWithBar(cmd, src)
-	if err != nil {
-		log.Printf("转换失败:%v\n", err)
-		return
-	}
-
-	// 检查转换后的文件是否为0字节,如果是则说明FFmpeg实际执行失败
-	checkOutputFileValid(dst)
-	//在这里添加一个功能,判断源文件和转换后的文件大小,源文件通常会大于转换后的文件所以用源文件的大小减去目标文件大小,之后用fmt.Sprintf打印出差值,单位为MB,保留三位小数
-	diffSize(src, dst)
-	// 如果是 WMV 文件,不删除源文件,直接返回
-	if strings.ToLower(filepath.Ext(src)) == ".wmv" {
-		log.Printf("WMV 文件已转换,保留原始文件: %s\n", src)
-		return
-	}
-	// 先尝试删除源文件
-	if err := os.Remove(src); err != nil {
-		log.Printf("删除源文件失败:%v\t尝试重命名源文件,添加 should_be_deleted\n", err)
-		//尝试重命名源文件,添加 should_be_deleted
-		nName := replaceExt(src, ".should_be_deleted")
-		if err := os.Rename(src, nName); err != nil {
-			log.Fatalf("重命名文件失败:%v\n", err)
-		}
-	}
-	// 源文件删除成功后,等待短暂时间确保文件句柄完全释放
-	time.Sleep(100 * time.Millisecond)
-	// 尝试重命名
-	src = replaceExt(src, ".mkv")
-	if err := os.Rename(dst, src); err != nil {
-		log.Fatalf("重命名文件失败:%v\n", err)
-	}
+	reencodeH265(src, fhd, false, 0, ".mkv", h265ArgsOptions{Container: ".mkv", Preset: "medium", CRF: "28"})
 }
 
 /*
@@ -87,208 +36,14 @@ func Convert2H265(src string, fhd, force bool, limit int) {
 		ReEncode2H265KeepContainer(src, fhd, force, limit)
 		return
 	}
-	mi := FastMediaInfo.GetStandMediaInfo(src)
-	vInfo := mi.Video
-	var cmd *exec.Cmd
-	// 输入侧 -threads 限制解码线程,0 表示自动;filter_threads 限制滤镜线程(x265 编码器线程需通过 pools 控制)
-	args := []string{"-threads", strconv.Itoa(limit)}
-	if limit > 0 {
-		args = append(args, "-filter_threads", strconv.Itoa(limit))
-	}
-	args = append(args, "-i", src)
-	dst := replaceExt(src, "_tmp.mp4")
-
-	// 优先检查分辨率是否需要转换
-	needsResize := fhd && overFHD(vInfo)
-
-	// HEVC编码且确实由libx265编码器产出时才跳过/仅补hvc1标签;
-	// 即使是HEVC,只要是硬件编码器(NVENC/QSV/AMF/VideoToolbox等)或非libx265产出,也走下方libx265重编码分支
-	if isH265(vInfo) && isEncodedByLibx265(src) && filepath.Ext(src) == ".mp4" {
-		if hasTag(vInfo) && !needsResize {
-			log.Printf("跳过已经是h265编码并且带有hvc1标签且分辨率符合要求的视频文件:%s\n", src)
-			return
-		}
-		if needsResize {
-			log.Printf("处理HEVC编码带有hvc1标签但分辨率超标的视频文件:%s\n", src)
-		} else {
-			log.Printf("处理HEVC编码但是不带有hvc1标签的视频文件:%s\n", src)
-		}
-		args = append(args, "-c:v", "copy", "-c:a", "copy", "-tag:v", "hvc1")
-		if needsResize {
-			args = append(args, "-vf", "scale=if(gt(iw\\,ih)\\,iw*1080/ih\\,1920):if(gt(iw\\,ih)\\,1080\\,ih*1920/iw):-2")
-		}
-	} else {
-		if isH265(vInfo) {
-			log.Printf("视频是HEVC编码但非libx265编码器产出,使用libx265重新编码:%s\n", src)
-		} else {
-			log.Printf("处理不是HEVC编码的视频文件:%s\n", src)
-		}
-		args = append(args, "-c:v", "libx265")
-		args = append(args, "-tag:v", "hvc1")
-		args = append(args, "-c:a", "libopus")
-		args = append(args, "-b:a", "160k")
-		args = append(args, "-application", "audio")
-		args = append(args, "-af", opusStereoDownmix)
-		args = append(args, "-preset", "slow")
-		args = append(args, "-crf", "24") // H.265的CRF 24在画质和大小之间取得良好平衡
-		// 根据源视频位深自动选择像素格式,避免不必要的10-bit转换
-		args = append(args, "-pix_fmt", "yuv420p")
-		// x265 自己的线程池不受 ffmpeg -threads 约束,必须用 pools 显式限制;limit 为 0 时保持自动
-		x265Params := "aq-mode=3:aq-strength=1.2:psy-rd=2.0:psy-rdoq=2.0:rdoq-level=1"
-		if limit > 0 {
-			x265Params += ":pools=" + strconv.Itoa(limit)
-		}
-		args = append(args, "-x265-params", x265Params) // 优化的心理视觉参数
-		if needsResize {
-			args = append(args, "-vf", "scale=if(gt(iw\\,ih)\\,iw*1080/ih\\,1920):if(gt(iw\\,ih)\\,1080\\,ih*1920/iw):-2")
-		}
-	}
-	// 如果视频带字幕流,字幕轨原样(copy)保留,不转码也不丢弃
-	args = appendSubtitleCopyArgs(args, src)
-	// 输出侧 -threads 限制编码器线程,0 表示由 FFmpeg 自行使用全部线程
-	args = append(args, "-threads", strconv.Itoa(limit))
-	args = append(args, "-map_chapters", "-1")
-	if force {
-		args = append(args, "-y")
-		log.Printf("强制覆盖输出文件:%s\n", dst)
-	}
-	args = append(args, dst)
-	cmd = exec.Command("ffmpeg", args...)
-
-	// 打印视频信息用于调试
-	log.Printf("视频信息 - 格式:%s, 编码:%s, 分辨率:%sx%s, 帧率:%s, 帧数:%s\n",
-		vInfo.Format, vInfo.CodecID, vInfo.Width, vInfo.Height, vInfo.FrameRate, vInfo.FrameCount)
-
-	// 直接使用 ExecCommandWithBar 执行命令
-	if err := stand.ExecCommandWithBar(cmd, src); err != nil {
-		log.Printf("转换失败:%v\n", err)
-		return
-	}
-
-	// 检查转换后的文件是否为0字节,如果是则说明FFmpeg实际执行失败
-	checkOutputFileValid(dst)
-
-	//在这里添加一个功能,判断源文件和转换后的文件大小,源文件通常会大于转换后的文件所以用源文件的大小减去目标文件大小,之后用fmt.Sprintf打印出差值,单位为MB,保留三位小数
-	diffSize(src, dst)
-	// 如果是 WMV 文件,不删除源文件,直接返回
-	if strings.ToLower(filepath.Ext(src)) == ".wmv" {
-		log.Printf("WMV 文件已转换,保留原始文件: %s\n", src)
-		return
-	}
-	// 先尝试删除源文件
-	if err := os.Remove(src); err != nil {
-		log.Printf("删除源文件失败:%v\t尝试重命名源文件,添加 should_be_deleted\n", err)
-		//尝试重命名源文件,添加 should_be_deleted
-		nName := replaceExt(src, ".should_be_deleted")
-		if err := os.Rename(src, nName); err != nil {
-			log.Fatalf("重命名文件失败:%v\n", err)
-		}
-	}
-	// 源文件删除成功后,等待短暂时间确保文件句柄完全释放
-	time.Sleep(100 * time.Millisecond)
-	// 尝试重命名
-	src = replaceExt(src, ".mp4")
-	if err := os.Rename(dst, src); err != nil {
-		log.Fatalf("重命名文件失败:%v\n", err)
-	}
+	reencodeH265(src, fhd, force, limit, ".mp4", h265ArgsOptions{Container: ".mp4", Preset: "slow"})
 }
 
 /*
 最终转换视频文件为带hvc1标签的MP4文件
 */
 func Convert2H265MP4(src string, fhd, force bool) (success bool) {
-	mi := FastMediaInfo.GetStandMediaInfo(src)
-	vInfo := mi.Video
-	var cmd *exec.Cmd
-	args := []string{"-i", src}
-	dst := replaceExt(src, "_tmp.mp4")
-
-	// 优先检查分辨率是否需要转换
-	needsResize := fhd && overFHD(vInfo)
-
-	// HEVC编码且确实由libx265编码器产出时才跳过/仅补hvc1标签;
-	// 即使是HEVC,只要是硬件编码器(NVENC/QSV/AMF/VideoToolbox等)或非libx265产出,也走下方libx265重编码分支
-	if isH265(vInfo) && isEncodedByLibx265(src) && filepath.Ext(src) == ".mp4" {
-		if hasTag(vInfo) && !needsResize {
-			log.Printf("跳过已经是h265编码并且带有hvc1标签且分辨率符合要求的视频文件:%s\n", src)
-			return
-		}
-		if needsResize {
-			log.Printf("处理HEVC编码带有hvc1标签但分辨率超标的视频文件:%s\n", src)
-		} else {
-			log.Printf("处理HEVC编码但是不带有hvc1标签的视频文件:%s\n", src)
-		}
-		args = append(args, "-c:v", "copy", "-c:a", "copy", "-tag:v", "hvc1")
-		if needsResize {
-			args = append(args, "-vf", "scale=if(gt(iw\\,ih)\\,iw*1080/ih\\,1920):if(gt(iw\\,ih)\\,1080\\,ih*1920/iw):-2")
-		}
-	} else {
-		if isH265(vInfo) {
-			log.Printf("视频是HEVC编码但非libx265编码器产出,使用libx265重新编码:%s\n", src)
-		} else {
-			log.Printf("处理不是HEVC编码的视频文件:%s\n", src)
-		}
-		args = append(args, "-c:v", "libx265")
-		args = append(args, "-tag:v", "hvc1")
-		args = append(args, "-c:a", "libopus")
-		args = append(args, "-b:a", "160k")
-		args = append(args, "-application", "audio")
-		args = append(args, "-af", opusStereoDownmix)
-		args = append(args, "-preset", "slow")
-		args = append(args, "-crf", "24") // H.265的CRF 24在画质和大小之间取得良好平衡
-		// 根据源视频位深自动选择像素格式,避免不必要的10-bit转换
-		args = append(args, "-pix_fmt", "yuv420p")
-		args = append(args, "-x265-params", "aq-mode=3:aq-strength=1.2:psy-rd=2.0:psy-rdoq=2.0:rdoq-level=1") // 优化的心理视觉参数
-		if needsResize {
-			args = append(args, "-vf", "scale=if(gt(iw\\,ih)\\,iw*1080/ih\\,1920):if(gt(iw\\,ih)\\,1080\\,ih*1920/iw):-2")
-		}
-	}
-	// 如果视频带字幕流,字幕轨原样(copy)保留,不转码也不丢弃
-	args = appendSubtitleCopyArgs(args, src)
-	args = append(args, "-map_chapters", "-1")
-	if force {
-		args = append(args, "-y")
-		log.Printf("强制覆盖输出文件:%s\n", dst)
-	}
-	args = append(args, dst)
-	cmd = exec.Command("ffmpeg", args...)
-
-	// 打印视频信息用于调试
-	log.Printf("视频信息 - 格式:%s, 编码:%s, 分辨率:%sx%s, 帧率:%s, 帧数:%s\n",
-		vInfo.Format, vInfo.CodecID, vInfo.Width, vInfo.Height, vInfo.FrameRate, vInfo.FrameCount)
-
-	if err := stand.ExecCommandWithBar(cmd, src); err != nil {
-		log.Printf("转换失败:%v\n", err)
-		return
-	}
-
-	// 检查转换后的文件是否为0字节,如果是则说明FFmpeg实际执行失败
-	checkOutputFileValid(dst)
-
-	//在这里添加一个功能,判断源文件和转换后的文件大小,源文件通常会大于转换后的文件所以用源文件的大小减去目标文件大小,之后用fmt.Sprintf打印出差值,单位为MB,保留三位小数
-	diffSize(src, dst)
-	// 如果是 WMV 文件,不删除源文件,直接返回
-	if strings.ToLower(filepath.Ext(src)) == ".wmv" {
-		log.Printf("WMV 文件已转换,保留原始文件: %s\n", src)
-		return
-	}
-	// 先尝试删除源文件
-	if err := os.Remove(src); err != nil {
-		log.Printf("删除源文件失败:%v\t尝试重命名源文件,添加 should_be_deleted\n", err)
-		//尝试重命名源文件,添加 should_be_deleted
-		nName := replaceExt(src, ".should_be_deleted")
-		if err := os.Rename(src, nName); err != nil {
-			log.Fatalf("重命名文件失败:%v\n", err)
-		}
-	}
-	// 源文件删除成功后,等待短暂时间确保文件句柄完全释放
-	time.Sleep(100 * time.Millisecond)
-	// 尝试重命名
-	src = replaceExt(src, ".mp4")
-	if err := os.Rename(dst, src); err != nil {
-		log.Fatalf("重命名文件失败:%v\n", err)
-	}
-	return true
+	return reencodeH265(src, fhd, force, 0, ".mp4", h265ArgsOptions{Container: ".mp4", Preset: "slow"})
 }
 
 // isEncodedByLibx265 通过 ffprobe 读取视频流的 encoder 标签判断是否由 libx265 编码.
@@ -338,105 +93,357 @@ func appendSubtitleCopyArgs(args []string, src string) []string {
 	return args
 }
 
-/*
-保持原容器格式重编码视频文件(MKV保持MKV,MP4保持MP4),视频流使用libx265重编码,
-编码参数与Convert2H265MP4保持一致;如果检测到原视频已经是libx265编码则跳过重编码
-limit 控制 FFmpeg 可使用的 CPU 线程数,填几就是几;填 0 时同样传 0,由 FFmpeg 自行使用全部线程
-*/
-func ReEncode2H265KeepContainer(src string, fhd, force bool, limit int) (success bool) {
-	mi := FastMediaInfo.GetStandMediaInfo(src)
+// scaleTo1080pFilter 把超过 1080p 的画面按短边 1080 等比缩小,长宽都取偶数以适配 yuv420
+const scaleTo1080pFilter = "scale=if(gt(iw\\,ih)\\,iw*1080/ih\\,1920):if(gt(iw\\,ih)\\,1080\\,ih*1920/iw):-2"
+
+// h265ArgsOptions 描述各转码入口在参数上的差异,参数的实际拼装全部集中在 buildH265StreamArgs
+type h265ArgsOptions struct {
+	Container string // 输出容器扩展名(小写,如 ".mp4"、".mkv"),用于判断容器是否与源一致
+	Limit     int    // FFmpeg 线程数上限,0 表示由 FFmpeg 自行决定
+	FHD       bool   // 源超过 1080p 时是否缩放到 1080p
+	Preset    string // x265 preset
+	CRF       string // 非空时直接使用该值,为空则按源视频参数动态推导
+}
+
+// h265StreamPlan 是一次 H.265 转换在视频/音频参数层面的结果
+type h265StreamPlan struct {
+	Args      []string // 需要追加到 -i 之后的参数
+	Skipped   bool     // 源文件已是目标状态,调用方应直接返回
+	Reencoded bool     // true 表示真正重编码,false 表示仅重新封装(流拷贝)
+}
+
+// buildH265StreamArgs 统一拼装 H.265 转换的视频/音频参数.
+// 所有转码入口都只调用它,调整编码参数(CRF、像素格式、x265 参数、preset、音频等)只需要改这一处.
+func buildH265StreamArgs(src string, mi *FastMediaInfo.PrettyInfo, opts h265ArgsOptions) h265StreamPlan {
 	vInfo := mi.Video
+	needsResize := opts.FHD && overFHD(vInfo)
 
-	// 已经是libx265编码则跳过重编码流程
-	if isEncodedByLibx265(src) {
-		log.Printf("视频已是libx265编码,跳过重编码:%s\n", src)
-		return
+	// 只有 HEVC、确实由 libx265 产出、且容器与输出一致时,才可能只需重新封装;
+	// 即使是 HEVC,只要来自硬件编码器(NVENC/QSV/AMF/VideoToolbox 等)或非 libx265 产出,也要重编码
+	alreadyLibx265 := isH265(vInfo) && isEncodedByLibx265(src) && strings.EqualFold(filepath.Ext(src), opts.Container)
+	if alreadyLibx265 && hasTag(vInfo) && !needsResize {
+		log.Printf("跳过已经是h265编码并且带有hvc1标签且分辨率符合要求的视频文件:%s\n", src)
+		return h265StreamPlan{Skipped: true}
 	}
-	log.Printf("视频非libx265编码,开始重编码:%s\n", src)
 
-	ext := filepath.Ext(src)
-	dst := strings.Replace(src, ext, "_tmp"+ext, 1)
-	// 输入侧 -threads 限制解码线程,0 表示自动;filter_threads 限制滤镜线程(x265 编码器线程需通过 pools 控制)
-	args := []string{"-threads", strconv.Itoa(limit)}
-	if limit > 0 {
-		args = append(args, "-filter_threads", strconv.Itoa(limit))
+	// 只是补 hvc1 标签且不用缩放时才能走流拷贝:-vf 与 -c:v copy 互斥,同时使用会被 FFmpeg 直接拒绝
+	if alreadyLibx265 && !needsResize {
+		log.Printf("处理HEVC编码但是不带有hvc1标签的视频文件:%s\n", src)
+		return h265StreamPlan{Args: []string{"-c:v", "copy", "-c:a", "copy", "-tag:v", "hvc1"}}
 	}
-	args = append(args, "-i", src)
 
-	// 带字幕流时字幕轨必须原样(copy)保留,不做任何转码/丢弃
-	if strings.ToLower(ext) == ".mkv" {
-		// MKV容器支持任意字幕格式,-map 0保留全部音频轨、字幕轨
-		args = append(args, "-map", "0")
-		args = append(args, "-c:s", "copy")
+	if alreadyLibx265 {
+		log.Printf("处理HEVC编码带有hvc1标签但分辨率超标的视频文件:%s\n", src)
+	} else if isH265(vInfo) {
+		log.Printf("视频是HEVC编码但非libx265编码器产出,使用libx265重新编码:%s\n", src)
 	} else {
-		// 其他容器(如MP4)默认只选择一条流,检测到字幕流时显式映射全部流并copy字幕轨
-		args = appendSubtitleCopyArgs(args, src)
+		log.Printf("处理不是HEVC编码的视频文件:%s\n", src)
 	}
 
+	// 像素格式/CRF/x265 参数由源视频分辨率、帧率、位深、源码率动态推导
+	profile := deriveX265EncodeProfile(mi, opts.FHD, opts.Limit)
+	crf := profile.CRF
+	if opts.CRF != "" {
+		crf = opts.CRF
+	}
+
+	var args []string
 	args = append(args, "-c:v", "libx265")
 	args = append(args, "-tag:v", "hvc1")
 	args = append(args, "-c:a", "libopus")
 	args = append(args, "-b:a", "160k")
 	args = append(args, "-application", "audio")
 	args = append(args, "-af", opusStereoDownmix)
-	args = append(args, "-preset", "slow")
-	args = append(args, "-crf", "24") // H.265的CRF 24在画质和大小之间取得良好平衡
-	// 根据源视频位深自动选择像素格式,避免不必要的10-bit转换
-	args = append(args, "-pix_fmt", "yuv420p")
-	// x265 自己的线程池不受 ffmpeg -threads 约束,必须用 pools 显式限制;limit 为 0 时保持自动
-	x265Params := "aq-mode=3:aq-strength=1.2:psy-rd=2.0:psy-rdoq=2.0:rdoq-level=1"
+	args = append(args, "-preset", opts.Preset)
+	args = append(args, "-crf", crf)
+	args = append(args, "-pix_fmt", profile.PixFmt)
+	// x265 自己的线程池不受 ffmpeg -threads 约束,必须用 pools 显式限制(已由推导函数拼好)
+	args = append(args, "-x265-params", profile.X265Params)
+	if needsResize {
+		args = append(args, "-vf", scaleTo1080pFilter)
+	}
+	return h265StreamPlan{Args: args, Reencoded: true}
+}
+
+// appendStreamMapping 按容器决定音轨/字幕轨的保留方式:
+// MKV 支持任意字幕格式,直接用 -map 0 保留全部轨道并 copy 字幕;
+// 其他容器默认只选一条流,检测到字幕流时才显式映射全部流并 copy 字幕轨
+func appendStreamMapping(args []string, src, container string) []string {
+	if container == ".mkv" {
+		return append(args, "-map", "0", "-c:s", "copy")
+	}
+	return appendSubtitleCopyArgs(args, src)
+}
+
+// reencodeH265 是所有 H.265 转码入口共用的执行骨架:探测 → 拼参数 → 执行 → 收尾.
+// 各入口只需描述差异(finalExt 决定最终扩展名,opts 决定编码参数).
+// finalExt 为空字符串表示保持源文件的扩展名.
+func reencodeH265(src string, fhd, force bool, limit int, finalExt string, opts h265ArgsOptions) bool {
+	mi := FastMediaInfo.GetStandMediaInfo(src)
+	vInfo := mi.Video
+
+	var args []string
+	// 输入侧 -threads 限制解码线程,filter_threads 限制滤镜线程(x265 编码器线程通过 pools 控制)
 	if limit > 0 {
-		x265Params += ":pools=" + strconv.Itoa(limit)
+		args = append(args, "-threads", strconv.Itoa(limit))
+		args = append(args, "-filter_threads", strconv.Itoa(limit))
 	}
-	args = append(args, "-x265-params", x265Params) // 优化的心理视觉参数
-	if fhd && overFHD(vInfo) {
-		args = append(args, "-vf", "scale=if(gt(iw\\,ih)\\,iw*1080/ih\\,1920):if(gt(iw\\,ih)\\,1080\\,ih*1920/iw):-2")
+	args = append(args, "-i", src)
+
+	opts.FHD = fhd
+	opts.Limit = limit
+	plan := buildH265StreamArgs(src, mi, opts)
+	if plan.Skipped {
+		return false
 	}
-	// 限制 FFmpeg 可使用的 CPU 线程数,0 表示由 FFmpeg 自行使用全部线程
-	args = append(args, "-threads", strconv.Itoa(limit))
+	args = append(args, plan.Args...)
+	args = appendStreamMapping(args, src, opts.Container)
+	// 输出侧 -threads 限制编码器线程
+	if limit > 0 {
+		args = append(args, "-threads", strconv.Itoa(limit))
+	}
 	args = append(args, "-map_chapters", "-1")
+	dst := replaceExt(src, "_tmp"+opts.Container)
 	if force {
 		args = append(args, "-y")
 		log.Printf("强制覆盖输出文件:%s\n", dst)
 	}
 	args = append(args, dst)
-	cmd := exec.Command("ffmpeg", args...)
 
 	// 打印视频信息用于调试
 	log.Printf("视频信息 - 格式:%s, 编码:%s, 分辨率:%sx%s, 帧率:%s, 帧数:%s\n",
 		vInfo.Format, vInfo.CodecID, vInfo.Width, vInfo.Height, vInfo.FrameRate, vInfo.FrameCount)
 
+	cmd := exec.Command("ffmpeg", args...)
+	log.Printf("开始执行命令:%s\n", cmd.String())
 	if err := stand.ExecCommandWithBar(cmd, src); err != nil {
 		log.Printf("转换失败:%v\n", err)
-		return
+		return false
 	}
 
 	// 检查转换后的文件是否为0字节,如果是则说明FFmpeg实际执行失败
 	checkOutputFileValid(dst)
+	return finalizeReencode(src, dst, finalExt, plan.Reencoded)
+}
 
-	//在这里添加一个功能,判断源文件和转换后的文件大小,源文件通常会大于转换后的文件所以用源文件的大小减去目标文件大小,之后用fmt.Sprintf打印出差值,单位为MB,保留三位小数
+// finalizeReencode 在转码成功后替换源文件:比较体积、删除源文件、把临时文件改名到最终文件名.
+// 所有转码入口共用这一套收尾逻辑.
+func finalizeReencode(src, dst, finalExt string, reencoded bool) bool {
 	diffSize(src, dst)
 	// 如果是 WMV 文件,不删除源文件,直接返回
-	if strings.ToLower(ext) == ".wmv" {
+	if strings.ToLower(filepath.Ext(src)) == ".wmv" {
 		log.Printf("WMV 文件已转换,保留原始文件: %s\n", src)
-		return
+		return false
+	}
+	// 转换的首要目的是统一到 H.265,体积变大不阻塞替换,只告警
+	if reencoded && !smallerThanSource(src, dst) {
+		log.Printf("警告:重编码后体积未减少,仍替换为 H.265:%s\n", src)
 	}
 	// 先尝试删除源文件
 	if err := os.Remove(src); err != nil {
 		log.Printf("删除源文件失败:%v\t尝试重命名源文件,添加 should_be_deleted\n", err)
 		//尝试重命名源文件,添加 should_be_deleted
-		nName := strings.Replace(src, ext, ".should_be_deleted", 1)
-		if err := os.Rename(src, nName); err != nil {
+		if err := os.Rename(src, replaceExt(src, ".should_be_deleted")); err != nil {
 			log.Fatalf("重命名文件失败:%v\n", err)
 		}
 	}
 	// 源文件删除成功后,等待短暂时间确保文件句柄完全释放
 	time.Sleep(100 * time.Millisecond)
-	// 容器格式未改变,直接把临时文件改回原文件名
-	if err := os.Rename(dst, src); err != nil {
+	target := src
+	if finalExt != "" {
+		target = replaceExt(src, finalExt)
+	}
+	if err := os.Rename(dst, target); err != nil {
 		log.Fatalf("重命名文件失败:%v\n", err)
 	}
 	return true
+}
+
+// x265EncodeProfile 是由源视频探测结果推导出的一组编码参数
+type x265EncodeProfile struct {
+	PixFmt     string // 输出像素格式,由源位深与色彩传输特性决定
+	CRF        string // 恒定质量因子,由分辨率/帧率/源码率综合推导
+	X265Params string // libx265 的码率分配与心理视觉参数
+}
+
+// deriveX265EncodeProfile 在调用 ffmpeg 之前,先用 mediainfo 探测到的源参数推导 H.265 编码参数,
+// 避免对所有视频套用同一组写死的值:参数过松会让纯色/渐变区域连成模糊的块(色带),
+// 参数过紧则白白牺牲体积和编码时间.
+func deriveX265EncodeProfile(mi *FastMediaInfo.PrettyInfo, fhd bool, limit int) x265EncodeProfile {
+	vInfo := mi.Video
+	gInfo := mi.General
+
+	srcW := atoiOrZero(vInfo.Width)
+	srcH := atoiOrZero(vInfo.Height)
+
+	// 输出分辨率:fhd 且源超过 1080p 时会被缩放,CRF 要按缩放后的分辨率取档
+	outW, outH := srcW, srcH
+	if fhd && overFHD(vInfo) {
+		if srcW >= srcH && srcH > 0 {
+			outH = 1080
+			outW = srcW * 1080 / srcH
+		} else if srcW > 0 {
+			outW = 1920
+			outH = srcH * 1920 / srcW
+		}
+	}
+	shortSide := outW
+	if outH < shortSide {
+		shortSide = outH
+	}
+	if shortSide == 0 {
+		shortSide = 1080 // 探测失败时按 1080p 保守处理
+	}
+	fps := atofOrZero(vInfo.FrameRate)
+	if fps <= 0 {
+		fps = 25
+	}
+	bitDepth := atoiOrZero(vInfo.BitDepth)
+	hdr := isHDRTransfer(vInfo.TransferCharacteristics)
+
+	// 10bit 源与 HDR 源必须保持 10bit:降到 8bit 后暗部渐变和纯色区域的量化误差会连成片,
+	// 观感上就是"模糊的块"和"奇怪的阴影";x265 的 10bit 开销很小,换来的是明显的色带抑制
+	pixFmt := "yuv420p"
+	if bitDepth >= 10 || hdr {
+		pixFmt = "yuv420p10le"
+	}
+
+	crf := h265BaseCRF(shortSide)
+	reasons := []string{fmt.Sprintf("输出分辨率%dx%d基准CRF%d", outW, outH, crf)}
+
+	// 10bit 在同视觉质量下允许略高的 CRF;HDR 画面对精度要求更高,反向收紧
+	if bitDepth >= 10 {
+		crf++
+		reasons = append(reasons, "10bit源+1")
+	}
+	if hdr {
+		crf--
+		reasons = append(reasons, "HDR源-1")
+	}
+	if fps > 60 {
+		crf--
+		reasons = append(reasons, "高帧率-1")
+	}
+
+	// 源码率相对分辨率是否充裕:每像素每帧比特数(bpp)
+	if bpp, ok := sourceBitsPerPixel(gInfo, outW, outH, fps); ok {
+		switch {
+		case bpp < 0.035 && isModernCodec(vInfo.Format):
+			// 源本身已被压得很狠,再按基准 CRF 压一次会叠加块效应
+			crf--
+			reasons = append(reasons, fmt.Sprintf("源码率偏低(bpp=%.3f)-1", bpp))
+		case bpp > 0.25:
+			// 源码率充足,可以放心压得更小
+			crf++
+			reasons = append(reasons, fmt.Sprintf("源码率充足(bpp=%.3f)+1", bpp))
+		}
+	}
+
+	if crf < 18 {
+		crf = 18
+	}
+	if crf > 28 {
+		crf = 28
+	}
+
+	// psy-rdoq 过高会把平坦区域的残差放大成"脏块",收敛到温和区间;
+	// SAO 保持默认开启(它对抑制色带有效),这里不做关闭
+	x265Params := "aq-mode=3:aq-strength=1.0:psy-rd=1.5:psy-rdoq=1.0:rdoq-level=1"
+	if limit > 0 {
+		x265Params += ":pools=" + strconv.Itoa(limit)
+	}
+
+	log.Printf("编码参数推导:%s;像素格式%s,CRF%d\n", strings.Join(reasons, ","), pixFmt, crf)
+	return x265EncodeProfile{PixFmt: pixFmt, CRF: strconv.Itoa(crf), X265Params: x265Params}
+}
+
+// h265BaseCRF 按输出分辨率短边给出基准 CRF:分辨率越高,单位面积的压缩压力越小,可以略放松
+func h265BaseCRF(shortSide int) int {
+	switch {
+	case shortSide >= 2160:
+		return 23
+	case shortSide >= 1080:
+		return 22
+	case shortSide >= 720:
+		return 23
+	case shortSide >= 480:
+		return 24
+	default:
+		return 25
+	}
+}
+
+// isHDRTransfer 判断色彩传输特性是否为 HDR(PQ / HLG)
+func isHDRTransfer(transfer string) bool {
+	t := strings.ToLower(transfer)
+	return strings.Contains(t, "2084") || strings.Contains(t, "hlg") || strings.Contains(t, "arib")
+}
+
+// isModernCodec 判断源编码是否与 H.265 效率可比,只有这类源的低码率才意味着"已被压过头"
+func isModernCodec(format string) bool {
+	switch strings.ToUpper(strings.TrimSpace(format)) {
+	case "AVC", "HEVC", "AV1", "VP9":
+		return true
+	}
+	return false
+}
+
+// sourceBitsPerPixel 用总码率与输出分辨率估算每像素每帧比特数,用于判断源码率是否充裕
+func sourceBitsPerPixel(gInfo FastMediaInfo.General, width, height int, fps float64) (float64, bool) {
+	if width <= 0 || height <= 0 || fps <= 0 {
+		return 0, false
+	}
+	bitrate := atofOrZero(gInfo.OverallBitRate)
+	if bitrate <= 0 {
+		// 总码率缺失时用文件大小与时长回退
+		size := atofOrZero(gInfo.FileSize)
+		duration := atofOrZero(gInfo.Duration)
+		if size <= 0 || duration <= 0 {
+			return 0, false
+		}
+		bitrate = size * 8 / duration
+	}
+	return bitrate / (float64(width) * float64(height) * fps), true
+}
+
+// smallerThanSource 判断重编码结果是否比源文件小,仅用于告警:
+// 低码率的老 H.264 转成 H.265 后体积可能反而变大,但转换的首要目的是统一编码格式,因此不阻塞替换
+func smallerThanSource(src, dst string) bool {
+	srcInfo, err := os.Stat(src)
+	if err != nil {
+		return true
+	}
+	dstInfo, err := os.Stat(dst)
+	if err != nil {
+		return true
+	}
+	return dstInfo.Size() < srcInfo.Size()
+}
+
+func atoiOrZero(s string) int {
+	v, err := strconv.Atoi(strings.TrimSpace(s))
+	if err != nil {
+		return 0
+	}
+	return v
+}
+
+func atofOrZero(s string) float64 {
+	v, err := strconv.ParseFloat(strings.TrimSpace(s), 64)
+	if err != nil {
+		return 0
+	}
+	return v
+}
+
+/*
+保持原容器格式重编码视频文件(MKV保持MKV,MP4保持MP4),视频流使用libx265重编码,
+编码参数由 buildH265StreamArgs 统一生成;是否跳过由同一处判断,不再单独预检
+limit 控制 FFmpeg 可使用的 CPU 线程数,填几就是几;填 0 时同样传 0,由 FFmpeg 自行使用全部线程
+*/
+func ReEncode2H265KeepContainer(src string, fhd, force bool, limit int) (success bool) {
+	// finalExt 为空表示保持源扩展名
+	return reencodeH265(src, fhd, force, limit, "", h265ArgsOptions{Container: strings.ToLower(filepath.Ext(src)), Preset: "slow"})
 }
 
 func isH265(vInfo FastMediaInfo.Video) bool {
@@ -460,96 +467,8 @@ func hasTag(vInfo FastMediaInfo.Video) bool {
 最终转换视频文件为带hvc1标签的MP4文件
 */
 func Convert2SmallerH265MP4(src string, fhd, force bool) {
-	mi := FastMediaInfo.GetStandMediaInfo(src)
-	vInfo := mi.Video
-	var cmd *exec.Cmd
-	args := []string{"-i", src}
-	dst := replaceExt(src, "_tmp.mp4")
-
-	// 优先检查分辨率是否需要转换
-	needsResize := fhd && overFHD(vInfo)
-
-	// HEVC编码且确实由libx265编码器产出时才跳过/仅补hvc1标签;
-	// 即使是HEVC,只要是硬件编码器(NVENC/QSV/AMF/VideoToolbox等)或非libx265产出,也走下方libx265重编码分支
-	if isH265(vInfo) && isEncodedByLibx265(src) && filepath.Ext(src) == ".mp4" {
-		if hasTag(vInfo) && !needsResize {
-			log.Printf("跳过已经是h265编码并且带有hvc1标签且分辨率符合要求的视频文件:%s\n", src)
-			return
-		}
-		if needsResize {
-			log.Printf("处理HEVC编码带有hvc1标签但分辨率超标的视频文件:%s\n", src)
-		} else {
-			log.Printf("处理HEVC编码但是不带有hvc1标签的视频文件:%s\n", src)
-		}
-		args = append(args, "-c:v", "copy", "-c:a", "copy", "-tag:v", "hvc1")
-		if needsResize {
-			args = append(args, "-vf", "scale=if(gt(iw\\,ih)\\,iw*1080/ih\\,1920):if(gt(iw\\,ih)\\,1080\\,ih*1920/iw):-2")
-		}
-	} else {
-		if isH265(vInfo) {
-			log.Printf("视频是HEVC编码但非libx265编码器产出,使用libx265重新编码:%s\n", src)
-		} else {
-			log.Printf("处理不是HEVC编码的视频文件:%s\n", src)
-		}
-		args = append(args, "-c:v", "libx265")
-		args = append(args, "-tag:v", "hvc1")
-		args = append(args, "-c:a", "libopus")
-		args = append(args, "-b:a", "160k")
-		args = append(args, "-application", "audio")
-		args = append(args, "-af", opusStereoDownmix)
-		args = append(args, "-preset", "fast")
-		args = append(args, "-crf", "28") // H.265的CRF 24在画质和大小之间取得良好平衡
-		// 根据源视频位深自动选择像素格式,避免不必要的10-bit转换
-		args = append(args, "-pix_fmt", "yuv420p")
-		if needsResize {
-			args = append(args, "-vf", "scale=if(gt(iw\\,ih)\\,iw*1080/ih\\,1920):if(gt(iw\\,ih)\\,1080\\,ih*1920/iw):-2")
-		}
-	}
-	// 如果视频带字幕流,字幕轨原样(copy)保留,不转码也不丢弃
-	args = appendSubtitleCopyArgs(args, src)
-	args = append(args, "-map_chapters", "-1")
-	if force {
-		args = append(args, "-y")
-		log.Printf("强制覆盖输出文件:%s\n", dst)
-	}
-	args = append(args, dst)
-	cmd = exec.Command("ffmpeg", args...)
-
-	// 打印视频信息用于调试
-	log.Printf("视频信息 - 格式:%s, 编码:%s, 分辨率:%sx%s, 帧率:%s, 帧数:%s\n",
-		vInfo.Format, vInfo.CodecID, vInfo.Width, vInfo.Height, vInfo.FrameRate, vInfo.FrameCount)
-
-	if err := stand.ExecCommandWithBar(cmd, src); err != nil {
-		log.Printf("转换失败:%v\n", err)
-		return
-	}
-
-	// 检查转换后的文件是否为0字节,如果是则说明FFmpeg实际执行失败
-	checkOutputFileValid(dst)
-
-	//在这里添加一个功能,判断源文件和转换后的文件大小,源文件通常会大于转换后的文件所以用源文件的大小减去目标文件大小,之后用fmt.Sprintf打印出差值,单位为MB,保留三位小数
-	diffSize(src, dst)
-	// 如果是 WMV 文件,不删除源文件,直接返回
-	if strings.ToLower(filepath.Ext(src)) == ".wmv" {
-		log.Printf("WMV 文件已转换,保留原始文件: %s\n", src)
-		return
-	}
-	// 先尝试删除源文件
-	if err := os.Remove(src); err != nil {
-		log.Printf("删除源文件失败:%v\t尝试重命名源文件,添加 should_be_deleted\n", err)
-		//尝试重命名源文件,添加 should_be_deleted
-		nName := replaceExt(src, ".should_be_deleted")
-		if err := os.Rename(src, nName); err != nil {
-			log.Fatalf("重命名文件失败:%v\n", err)
-		}
-	}
-	// 源文件删除成功后,等待短暂时间确保文件句柄完全释放
-	time.Sleep(100 * time.Millisecond)
-	// 尝试重命名
-	src = replaceExt(src, ".mp4")
-	if err := os.Rename(dst, src); err != nil {
-		log.Fatalf("重命名文件失败:%v\n", err)
-	}
+	// 该入口刻意压得更狠:preset 更快、CRF 固定 28,其余参数仍走公共函数
+	reencodeH265(src, fhd, force, 0, ".mp4", h265ArgsOptions{Container: ".mp4", Preset: "fast", CRF: "28"})
 }
 
 func overFHD(vInfo FastMediaInfo.Video) bool {
@@ -591,81 +510,8 @@ func CloneMkv2H265(src string) {
 		log.Printf("文件格式不是mkv,请检查文件:%s\n", src)
 		return
 	}
-	mi := FastMediaInfo.GetStandMediaInfo(src)
-	vInfo := mi.Video
-	var cmd *exec.Cmd
-	args := []string{"-i", src}
-	dst := replaceExt(src, "_tmp.mkv")
-
-	// 优先检查分辨率是否需要转换(MKV默认启用FHD检查)
-	needsResize := overFHD(vInfo)
-
-	// HEVC编码且确实由libx265编码器产出时才跳过/仅补hvc1标签;
-	// 即使是HEVC,只要是硬件编码器(NVENC/QSV/AMF/VideoToolbox等)或非libx265产出,也走下方libx265重编码分支
-	if isH265(vInfo) && isEncodedByLibx265(src) && strings.ToLower(filepath.Ext(src)) == ".mkv" {
-		if hasTag(vInfo) && !needsResize {
-			log.Printf("跳过已经是h265编码并且带有hvc1标签且分辨率符合要求的mkv视频文件:%s\n", src)
-			return
-		}
-		if needsResize {
-			log.Printf("处理HEVC编码带有hvc1标签但分辨率超标的mkv视频文件:%s\n", src)
-		} else {
-			log.Printf("处理HEVC编码但是不带有hvc1标签的视频文件:%s\n", src)
-		}
-		args = append(args, "-map", "0", "-c:v", "copy", "-c:a", "copy", "-c:s", "copy", "-tag:v", "hvc1")
-		if needsResize {
-			args = append(args, "-vf", "scale=if(gt(iw\\,ih)\\,iw*1080/ih\\,1920):if(gt(iw\\,ih)\\,1080\\,ih*1920/iw):-2")
-		}
-	} else {
-		if isH265(vInfo) {
-			log.Printf("视频是HEVC编码但非libx265编码器产出,使用libx265重新编码:%s\n", src)
-		} else {
-			log.Printf("处理不是HEVC编码的视频文件:%s\n", src)
-		}
-		args = append(args, "-map", "0", "-c:v", "libx265", "-tag:v", "hvc1", "-c:s", "copy")
-		args = append(args, "-c:a", "libopus")
-		args = append(args, "-b:a", "160k")
-		args = append(args, "-application", "audio")
-		args = append(args, "-af", opusStereoDownmix)
-		if needsResize {
-			args = append(args, "-vf", "scale=if(gt(iw\\,ih)\\,iw*1080/ih\\,1920):if(gt(iw\\,ih)\\,1080\\,ih*1920/iw):-2")
-		}
-	}
-	args = append(args, "-map_chapters", "-1")
-	args = append(args, dst)
-	cmd = exec.Command("ffmpeg", args...)
-	log.Printf("开始执行命令:%s\n", cmd.String())
-	if err := stand.ExecCommandWithBar(cmd, src); err != nil {
-		log.Printf("转换失败:%v\n", err)
-		return
-	}
-
-	// 检查转换后的文件是否为0字节,如果是则说明FFmpeg实际执行失败
-	checkOutputFileValid(dst)
-
-	//在这里添加一个功能,判断源文件和转换后的文件大小,源文件通常会大于转换后的文件所以用源文件的大小减去目标文件大小,之后用fmt.Sprintf打印出差值,单位为MB,保留三位小数
-	diffSize(src, dst)
-	// 如果是 WMV 文件,不删除源文件,直接返回
-	if strings.ToLower(filepath.Ext(src)) == ".wmv" {
-		log.Printf("WMV 文件已转换,保留原始文件: %s\n", src)
-		return
-	}
-	// 先尝试删除源文件
-	if err := os.Remove(src); err != nil {
-		log.Printf("删除源文件失败:%v\t尝试重命名源文件,添加 should_be_deleted\n", err)
-		//尝试重命名源文件,添加 should_be_deleted
-		nName := replaceExt(src, ".should_be_deleted")
-		if err := os.Rename(src, nName); err != nil {
-			log.Fatalf("重命名文件失败:%v\n", err)
-		}
-	}
-	// 源文件删除成功后,等待短暂时间确保文件句柄完全释放
-	time.Sleep(100 * time.Millisecond)
-	// 尝试重命名
-	src = replaceExt(src, ".mkv")
-	if err := os.Rename(dst, src); err != nil {
-		log.Fatalf("重命名文件失败:%v\n", err)
-	}
+	// MKV 默认总是按 FHD 检查缩放,其余与 ConvertMKV2H265 完全一致
+	reencodeH265(src, true, false, 0, ".mkv", h265ArgsOptions{Container: ".mkv", Preset: "medium", CRF: "28"})
 }
 
 /*
@@ -703,6 +549,10 @@ func FastConvertVideo2StandAvc(src string) {
 	checkOutputFileValid(tmp_name)
 	if err := os.Remove(src); err != nil {
 		log.Fatalf("删除源文件失败:%v\n", err)
+	}
+	// 临时文件改名为最终文件名,保持与其它转码函数一致的行为
+	if err := os.Rename(tmp_name, replaceExt(src, ".mp4")); err != nil {
+		log.Fatalf("重命名文件失败:%v\n", err)
 	}
 }
 
@@ -775,20 +625,20 @@ func RotateVideo(src string, direction string) {
 		log.Printf("请输入正确的旋转方向:%s\n", direction)
 		return
 	}
-	if hasNvidia() {
+	if hasEncoder(encoderNVENC) {
 		// NVIDIA NVENC: 使用高质量预设,CRF模式保持画质
 		args = append(args, "-c:v", "h264_nvenc")
 		args = append(args, "-preset", "p5") // slow预设,质量与速度平衡
 		args = append(args, "-rc", "vbr")    // 可变比特率
 		args = append(args, "-cq", "18")     // 恒定质量等级,18为高质量
 		args = append(args, "-b:v", "0")     // 不限制最大比特率
-	} else if hasIntel() {
+	} else if hasEncoder(encoderQSV) {
 		// Intel QSV: 使用ICQ模式获得最佳质量
 		args = append(args, "-c:v", "h264_qsv")
 		args = append(args, "-global_quality", "18")   // ICQ质量等级,18为高质量
 		args = append(args, "-look_ahead", "1")        // 启用前瞻分析
 		args = append(args, "-look_ahead_depth", "40") // 前瞻深度
-	} else if hasAMD() {
+	} else if hasEncoder(encoderAMF) {
 		// AMD AMF: 使用质量优先预设
 		args = append(args, "-c:v", "h264_amf")
 		args = append(args, "-quality", "quality") // 质量优先模式
@@ -878,35 +728,28 @@ func DjiVideoConvert(src, dst string) {
 	// 检查转换后的文件是否为0字节,如果是则说明FFmpeg实际执行失败
 	checkOutputFileValid(dst)
 }
-func hasNvidia() bool {
-	// 检查FFmpeg是否支持NVIDIA NVENC H.264编码器
-	cmd := exec.Command("ffmpeg", "-encoders")
-	output, err := cmd.CombinedOutput()
-	if err != nil {
-		return false
-	}
-	// 查找h264_nvenc编码器
-	return strings.Contains(string(output), "h264_nvenc")
+// ffmpegEncoders 缓存 ffmpeg -encoders 的输出,避免每个编码器判断都重新启动一次进程
+var (
+	ffmpegEncodersOnce sync.Once
+	ffmpegEncoders     string
+)
+
+// hasEncoder 判断当前 FFmpeg 构建是否包含指定编码器
+func hasEncoder(name string) bool {
+	ffmpegEncodersOnce.Do(func() {
+		output, err := exec.Command("ffmpeg", "-encoders").CombinedOutput()
+		if err != nil {
+			log.Printf("读取 ffmpeg 编码器列表失败:%v\n", err)
+			return
+		}
+		ffmpegEncoders = string(output)
+	})
+	return strings.Contains(ffmpegEncoders, name)
 }
 
-func hasIntel() bool {
-	// 检查FFmpeg是否支持Intel QSV H.264编码器
-	cmd := exec.Command("ffmpeg", "-encoders")
-	output, err := cmd.CombinedOutput()
-	if err != nil {
-		return false
-	}
-	// 查找h264_qsv编码器
-	return strings.Contains(string(output), "h264_qsv")
-}
-
-func hasAMD() bool {
-	// 检查FFmpeg是否支持AMD VCE H.264编码器
-	cmd := exec.Command("ffmpeg", "-encoders")
-	output, err := cmd.CombinedOutput()
-	if err != nil {
-		return false
-	}
-	// 查找h264_amf编码器
-	return strings.Contains(string(output), "h264_amf")
-}
+// 硬件编码器名称,NVENC / QSV / AMF 三者取第一个可用的
+const (
+	encoderNVENC = "h264_nvenc"
+	encoderQSV   = "h264_qsv"
+	encoderAMF   = "h264_amf"
+)
